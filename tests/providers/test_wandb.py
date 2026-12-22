@@ -1,0 +1,195 @@
+"""Tests for the W&B Inference OpenAI-chat provider profile."""
+
+from functools import partial
+from types import SimpleNamespace
+
+import httpx2
+import pytest
+
+from free_claude_code.application.errors import InvalidRequestError
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+from free_claude_code.config.provider_catalog import WANDB_INFERENCE_DEFAULT_BASE
+from free_claude_code.core.reasoning import ReasoningPolicy
+from free_claude_code.providers.openai_chat import OpenAIChatProvider
+from tests.providers.request_factory import minimal_messages_request
+from tests.providers.support import (
+    REASONING_OFF,
+    REASONING_ON,
+    assert_chat_client,
+    capture_openai_chat_wire_body,
+    immediate_admission,
+    list_models_with_responses,
+    make_provider_config,
+    messages_chat_body,
+    profiled_provider,
+)
+from tests.wire_payload import array_payload
+
+
+@pytest.fixture
+def wandb_provider() -> OpenAIChatProvider:
+    return profiled_provider(
+        "wandb",
+        make_provider_config(
+            api_key="test-wandb-key",
+            base_url=WANDB_INFERENCE_DEFAULT_BASE,
+        ),
+        admission=immediate_admission(provider_name="wandb"),
+    )
+
+
+_request = partial(minimal_messages_request, "openai/gpt-oss-20b")
+
+
+def test_init_uses_documented_endpoint(wandb_provider: OpenAIChatProvider) -> None:
+    assert_chat_client(
+        wandb_provider, api_key="test-wandb-key", base_url=WANDB_INFERENCE_DEFAULT_BASE
+    )
+    assert wandb_provider.profile.provider_name == "WANDB"
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "enabled"),
+    [(REASONING_OFF, False), (REASONING_ON, True)],
+)
+def test_build_request_body_encodes_documented_thinking_control(
+    wandb_provider: OpenAIChatProvider,
+    reasoning: ReasoningPolicy,
+    enabled: bool,
+) -> None:
+    body = messages_chat_body(wandb_provider, _request(), reasoning=reasoning)
+
+    assert body["extra_body"] == {"chat_template_kwargs": {"enable_thinking": enabled}}
+
+
+def test_build_request_body_uses_provider_defaults_when_reasoning_is_inherited(
+    wandb_provider: OpenAIChatProvider,
+) -> None:
+    body = messages_chat_body(
+        wandb_provider, _request(), reasoning=ReasoningPolicy.provider_default()
+    )
+
+    assert "extra_body" not in body
+
+
+def test_build_request_body_uses_native_reasoning_field_and_keeps_tools(
+    wandb_provider: OpenAIChatProvider,
+) -> None:
+    request = _request(
+        messages=[
+            {"role": "user", "content": "Inspect the file."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Read it first."},
+                    {"type": "text", "text": "I will inspect it."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "read_file",
+                        "input": {"path": "example.py"},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "print('hello')",
+                    }
+                ],
+            },
+        ]
+    )
+
+    body = messages_chat_body(wandb_provider, request)
+
+    assert array_payload(body["messages"])[1] == {
+        "role": "assistant",
+        "content": "I will inspect it.",
+        "reasoning": "Read it first.",
+        "tool_calls": [
+            {
+                "id": "toolu_1",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": '{"path": "example.py"}',
+                },
+            }
+        ],
+    }
+    assert array_payload(body["messages"])[2] == {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": "print('hello')",
+    }
+    assert (
+        wandb_provider.profile.native_reasoning_delta(
+            SimpleNamespace(reasoning="new thought")
+        )[1]
+        == "new thought"
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["reasoning", "reasoning_effort", "thinking", "enable_thinking"],
+)
+def test_build_request_body_rejects_caller_reasoning_override(
+    wandb_provider: OpenAIChatProvider,
+    field: str,
+) -> None:
+    request = _request(extra_body={field: "caller-owned"})
+
+    with pytest.raises(InvalidRequestError, match="must not override reasoning"):
+        _ = messages_chat_body(wandb_provider, request, reasoning=REASONING_ON)
+
+
+@pytest.mark.asyncio
+async def test_wire_body_uses_current_output_limit_and_thinking_fields(
+    wandb_provider: OpenAIChatProvider,
+) -> None:
+    body = messages_chat_body(wandb_provider, _request(), reasoning=REASONING_ON)
+
+    wire_body = await capture_openai_chat_wire_body(body)
+
+    assert wire_body["max_completion_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+    assert "max_tokens" not in wire_body
+    assert wire_body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "extra_body" not in wire_body
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_uses_documented_endpoint_and_bearer_auth() -> None:
+    provider = profiled_provider(
+        "wandb",
+        make_provider_config(
+            api_key="wire-wandb-key", base_url=WANDB_INFERENCE_DEFAULT_BASE
+        ),
+    )
+    response = httpx2.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [
+                {
+                    "id": "openai/gpt-oss-20b",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "system",
+                    "root": "openai/gpt-oss-20b",
+                }
+            ],
+        },
+    )
+
+    model_infos = await list_models_with_responses(provider, response)
+
+    assert model_infos == frozenset({ProviderModelInfo("openai/gpt-oss-20b")})
+    assert str(response.request.url) == "https://api.inference.wandb.ai/v1/models"
+    assert response.request.headers["authorization"] == "Bearer wire-wandb-key"
+    assert "openai-project" not in response.request.headers

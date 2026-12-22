@@ -1,0 +1,199 @@
+"""Tests for the Agnes AI OpenAI-chat provider profile."""
+
+from functools import partial
+
+import httpx2
+import pytest
+
+from free_claude_code.application.errors import InvalidRequestError
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+from free_claude_code.config.provider_catalog import AGNES_DEFAULT_BASE
+from free_claude_code.core.reasoning import ReasoningPolicy
+from free_claude_code.providers.openai_chat import OpenAIChatProvider
+from tests.providers.request_factory import minimal_messages_request
+from tests.providers.support import (
+    REASONING_OFF,
+    REASONING_ON,
+    assert_chat_client,
+    immediate_admission,
+    list_models_with_responses,
+    make_provider_config,
+    messages_chat_body,
+    profiled_provider,
+)
+from tests.wire_payload import array_payload, object_payload
+
+
+@pytest.fixture
+def agnes_provider() -> OpenAIChatProvider:
+    return profiled_provider(
+        "agnes",
+        make_provider_config(
+            api_key="test-agnes-key",
+            base_url=AGNES_DEFAULT_BASE,
+        ),
+        admission=immediate_admission(provider_name="agnes"),
+    )
+
+
+_request = partial(minimal_messages_request, "agnes-2.0-flash")
+
+
+def test_init_uses_documented_endpoint(
+    agnes_provider: OpenAIChatProvider,
+) -> None:
+    assert_chat_client(
+        agnes_provider, api_key="test-agnes-key", base_url=AGNES_DEFAULT_BASE
+    )
+    assert agnes_provider.profile.provider_name == "AGNES"
+
+
+def test_build_request_body_preserves_common_chat_tools_and_images(
+    agnes_provider: OpenAIChatProvider,
+) -> None:
+    request = _request(
+        system="Be concise.",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this image."},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "aW1hZ2U=",
+                        },
+                    },
+                ],
+            }
+        ],
+        tools=[
+            {
+                "name": "inspect_image",
+                "description": "Inspect an image",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"detail": {"type": "string"}},
+                },
+            }
+        ],
+    )
+
+    body = messages_chat_body(agnes_provider, request)
+
+    assert body["model"] == "agnes-2.0-flash"
+    assert body["max_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+    assert array_payload(body["messages"])[0] == {
+        "role": "system",
+        "content": "Be concise.",
+    }
+    assert object_payload(array_payload(body["messages"])[1])["content"] == [
+        {"type": "text", "text": "Inspect this image."},
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
+        },
+    ]
+    assert (
+        object_payload(object_payload(array_payload(body["tools"])[0])["function"])[
+            "name"
+        ]
+        == "inspect_image"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "enabled"),
+    [(REASONING_OFF, False), (REASONING_ON, True)],
+)
+def test_build_request_body_encodes_documented_thinking_control(
+    agnes_provider: OpenAIChatProvider,
+    reasoning: ReasoningPolicy,
+    enabled: bool,
+) -> None:
+    request = _request()
+
+    body = messages_chat_body(agnes_provider, request, reasoning=reasoning)
+
+    assert body["extra_body"] == {"chat_template_kwargs": {"enable_thinking": enabled}}
+
+
+def test_build_request_body_omits_thinking_control_for_provider_default(
+    agnes_provider: OpenAIChatProvider,
+) -> None:
+    request = _request()
+
+    body = messages_chat_body(
+        agnes_provider, request, reasoning=ReasoningPolicy.provider_default()
+    )
+
+    assert "extra_body" not in body
+
+
+def test_build_request_body_keeps_readable_reasoning_separate(
+    agnes_provider: OpenAIChatProvider,
+) -> None:
+    request = _request(
+        messages=[
+            {"role": "user", "content": "Solve it."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Work through it."},
+                    {"type": "text", "text": "The answer is 42."},
+                ],
+            },
+            {"role": "user", "content": "Continue."},
+        ]
+    )
+
+    body = messages_chat_body(agnes_provider, request)
+
+    assistant = array_payload(body["messages"])[1]
+    assert assistant == {
+        "role": "assistant",
+        "content": "The answer is 42.",
+        "reasoning_content": "Work through it.",
+    }
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_effort"])
+def test_build_request_body_rejects_caller_reasoning_override(
+    agnes_provider: OpenAIChatProvider,
+    field: str,
+) -> None:
+    request = _request(extra_body={field: "caller-owned"})
+
+    with pytest.raises(InvalidRequestError, match="must not override reasoning"):
+        _ = messages_chat_body(agnes_provider, request, reasoning=REASONING_ON)
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_uses_documented_endpoint_and_auth() -> None:
+    provider = profiled_provider(
+        "agnes",
+        make_provider_config(api_key="wire-agnes-key", base_url=AGNES_DEFAULT_BASE),
+    )
+    response = httpx2.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [
+                {
+                    "id": "agnes-2.0-flash",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "agnes-ai",
+                }
+            ],
+        },
+    )
+
+    model_infos = await list_models_with_responses(provider, response)
+
+    assert model_infos == frozenset({ProviderModelInfo("agnes-2.0-flash")})
+    assert str(response.request.url) == "https://apihub.agnes-ai.com/v1/models"
+    assert response.request.headers["authorization"] == "Bearer wire-agnes-key"

@@ -1,0 +1,522 @@
+"""Tests for the OpenRouter OpenAI-chat provider."""
+
+import json
+from collections.abc import AsyncIterator, Mapping, Sequence
+from types import SimpleNamespace
+
+import httpx2
+import openai
+import pytest
+from openai.types.chat import ChatCompletionChunk
+
+from free_claude_code.application.errors import InvalidRequestError
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+from free_claude_code.core.anthropic.models import MessagesRequest
+from free_claude_code.core.anthropic.sse import parse_sse_text
+from free_claude_code.core.failures import FailureKind
+from free_claude_code.core.json_types import JsonObject, JsonValue
+from free_claude_code.core.model_capabilities import ModelInputModality
+from free_claude_code.core.reasoning import DEFAULT_REASONING_POLICY
+from free_claude_code.providers.failure_reporting import finalize_provider_failure
+from free_claude_code.providers.open_router import OpenRouterProvider
+from free_claude_code.providers.open_router.client import OpenRouterChatBehavior
+from free_claude_code.providers.openai_chat import OpenAIChatProvider
+from tests.provider_calls import provider_call
+from tests.providers.request_factory import make_messages_request
+from tests.providers.support import (
+    REASONING_OFF,
+    SDKStreamDouble,
+    assert_chat_client,
+    assert_cleanup_closes_client,
+    immediate_admission,
+    list_standard_models,
+    make_provider_config,
+    messages_chat_body,
+    scripted_chat,
+    sdk_chat_chunk,
+)
+from tests.stream_contracts import text_content, thinking_content
+from tests.wire_payload import array_payload, object_payload
+
+
+def image_routing_error_body() -> JsonObject:
+    return {
+        "message": "No endpoints found that support image input",
+        "code": 404,
+        "metadata": {"failed_routing_step": "Filter by Image Support"},
+    }
+
+
+def routing_error(body: JsonValue, status: int = 404) -> openai.APIStatusError:
+    return openai.APIStatusError(
+        "OpenRouter routing failed",
+        response=httpx2.Response(
+            status,
+            request=httpx2.Request(
+                "POST", "https://openrouter.ai/api/v1/chat/completions"
+            ),
+        ),
+        body=body,
+    )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "message", ["No endpoints found that support image input", "Image routing rejected"]
+)
+def test_image_routing_failure_explains_unsupported_input(
+    wrapped: bool, message: str
+) -> None:
+    body = {**image_routing_error_body(), "message": message}
+    error = routing_error({"error": body} if wrapped else body)
+    behavior = OpenRouterChatBehavior()
+    assert behavior.media_rejected(error)
+    failure = finalize_provider_failure(
+        error,
+        provider_name="OPENROUTER",
+        read_timeout_s=30,
+        request_id="req_image",
+        provider_failure_override=behavior.failure_override,
+    )
+    assert failure.kind == FailureKind.INVALID_REQUEST
+    assert failure.status_code == 400
+    assert failure.retryable is False
+    assert "Remove the image" in failure.message
+    assert "image-capable" in failure.message
+    assert message in failure.message
+    assert "HTTP 404" in failure.message
+    assert "req_image" in failure.message
+    assert (
+        finalize_provider_failure(
+            error, provider_name="OTHER", read_timeout_s=30, request_id=None
+        ).status_code
+        == 404
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"message": "Model not found", "code": 404},
+        {**image_routing_error_body(), "metadata": {}},
+        {
+            **image_routing_error_body(),
+            "metadata": {"failed_routing_step": "Filter by Data Policy"},
+        },
+        {**image_routing_error_body(), "metadata": None},
+        {**image_routing_error_body(), "code": "404"},
+        {**image_routing_error_body(), "code": 404.0},
+        {**image_routing_error_body(), "code": 400},
+        {**image_routing_error_body(), "message": None},
+        {**image_routing_error_body(), "error": image_routing_error_body()},
+        {"error": "malformed"},
+        "No endpoints found that support image input",
+        None,
+    ],
+)
+def test_unrelated_routing_errors_keep_shared_policy(body: JsonValue) -> None:
+    error = routing_error(body)
+    behavior = OpenRouterChatBehavior()
+    assert behavior.failure_override(error) is None
+    assert not behavior.media_rejected(error)
+    failure = finalize_provider_failure(
+        error,
+        provider_name="OPENROUTER",
+        read_timeout_s=30,
+        request_id=None,
+        provider_failure_override=behavior.failure_override,
+    )
+    assert failure.status_code == 404
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 429, 500, 200])
+def test_image_metadata_does_not_override_other_http_status(status: int) -> None:
+    assert (
+        OpenRouterChatBehavior().failure_override(
+            routing_error(image_routing_error_body(), status)
+        )
+        is None
+    )
+
+
+class AsyncStream(SDKStreamDouble[ChatCompletionChunk]):
+    def __init__(self, chunks: list[ChatCompletionChunk]):
+        self._chunks = chunks
+        self.closed = False
+        super().__init__(self._iter(), close=self.aclose)
+
+    async def _iter(self) -> AsyncIterator[ChatCompletionChunk]:
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def make_request(**overrides: object) -> MessagesRequest:
+    return make_messages_request("moonshotai/kimi-k2.6:free", **overrides)
+
+
+def _make_provider() -> OpenRouterProvider:
+    return OpenRouterProvider(
+        make_provider_config(
+            api_key="test_openrouter_key",
+            base_url="https://openrouter.ai/api/v1",
+        ),
+        admission=immediate_admission(),
+    )
+
+
+@pytest.fixture
+def open_router_provider() -> OpenRouterProvider:
+    return _make_provider()
+
+
+def _chunk(
+    *,
+    content: str | None = None,
+    reasoning_content: str | None = None,
+    reasoning_details: Sequence[Mapping[str, JsonValue]] | None = None,
+    finish_reason: str | None = None,
+) -> ChatCompletionChunk:
+    delta = SimpleNamespace(
+        content=content,
+        reasoning_content=reasoning_content,
+        tool_calls=None,
+    )
+    if reasoning_details is not None:
+        delta.reasoning_details = reasoning_details
+    choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
+    return sdk_chat_chunk(SimpleNamespace(choices=[choice], usage=None))
+
+
+def test_init_uses_openai_chat_provider(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    assert isinstance(open_router_provider, OpenAIChatProvider)
+    assert_chat_client(
+        open_router_provider,
+        api_key="test_openrouter_key",
+        base_url="https://openrouter.ai/api/v1",
+    )
+
+
+def test_build_request_body_uses_openai_chat_shape(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    body = messages_chat_body(
+        open_router_provider, make_request(), reasoning=DEFAULT_REASONING_POLICY
+    )
+
+    assert body["model"] == "moonshotai/kimi-k2.6:free"
+    assert body["temperature"] == 0.5
+    assert body["messages"] == [
+        {"role": "system", "content": "System prompt"},
+        {"role": "user", "content": "Hello"},
+    ]
+    assert body["max_tokens"] == 100
+    assert "extra_body" not in body
+
+
+def test_build_request_body_default_max_tokens(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    body = messages_chat_body(
+        open_router_provider,
+        make_request(max_tokens=None),
+        reasoning=DEFAULT_REASONING_POLICY,
+    )
+
+    assert body["max_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def test_openrouter_extra_body_rejects_overriding_reserved_fields(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    with pytest.raises(InvalidRequestError, match="model"):
+        _ = messages_chat_body(
+            open_router_provider,
+            make_request(extra_body={"model": "hijack"}),
+            reasoning=DEFAULT_REASONING_POLICY,
+        )
+
+
+def test_openrouter_extra_body_allows_provider_keys(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    body = messages_chat_body(
+        open_router_provider,
+        make_request(extra_body={"transforms": ["no-web"], "plugins": []}),
+        reasoning=REASONING_OFF,
+    )
+
+    assert body["extra_body"] == {
+        "transforms": ["no-web"],
+        "plugins": [],
+        "reasoning": {"enabled": False},
+    }
+
+
+def test_build_request_body_disables_reasoning_when_client_disables_it(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    request = make_request(thinking={"type": "disabled"})
+    body = messages_chat_body(open_router_provider, request)
+
+    assert object_payload(body["extra_body"])["reasoning"] == {"enabled": False}
+
+
+def test_build_request_body_maps_thinking_budget_to_reasoning_max_tokens(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    request = make_request(thinking={"type": "enabled", "budget_tokens": 4096})
+    body = messages_chat_body(open_router_provider, request)
+
+    assert object_payload(body["extra_body"])["reasoning"] == {"max_tokens": 4096}
+
+
+def test_build_request_body_replays_openrouter_reasoning_details(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    detail = {"type": "reasoning.encrypted", "data": "opaque"}
+    request = MessagesRequest.model_validate(
+        {
+            "model": "m",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": '{"type":"reasoning.encrypted","data":"opaque"}',
+                        },
+                        {"type": "text", "text": "Need a tool."},
+                    ],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+        }
+    )
+
+    body = messages_chat_body(open_router_provider, request)
+
+    assistant = next(
+        msg
+        for msg in array_payload(body["messages"])
+        if object_payload(msg)["role"] == "assistant"
+    )
+    assert object_payload(assistant)["reasoning_details"] == [detail]
+
+
+def test_reasoning_details_skip_neutral_tool_turn_boundary(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    first_detail = {"type": "reasoning.encrypted", "data": "first"}
+    second_detail = {"type": "reasoning.encrypted", "data": "second"}
+    request = MessagesRequest.model_validate(
+        {
+            "model": "m",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": json.dumps(first_detail),
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "call_read",
+                            "name": "Read",
+                            "input": {},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_read",
+                            "content": "contents",
+                        }
+                    ],
+                },
+                {"role": "user", "content": "continue"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": json.dumps(second_detail),
+                        },
+                        {"type": "text", "text": "done"},
+                    ],
+                },
+            ],
+        }
+    )
+
+    body = messages_chat_body(open_router_provider, request)
+
+    assistants = [
+        message
+        for message in array_payload(body["messages"])
+        if object_payload(message)["role"] == "assistant"
+    ]
+    assert object_payload(assistants[0])["reasoning_details"] == [first_detail]
+    assert assistants[1] == {"role": "assistant", "content": " "}
+    assert object_payload(assistants[2])["reasoning_details"] == [second_detail]
+
+
+def test_reasoning_details_preserve_redacted_only_assistant_after_tool(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    first_detail = {"type": "reasoning.encrypted", "data": "first"}
+    second_detail = {"type": "reasoning.encrypted", "data": "second"}
+    request = MessagesRequest.model_validate(
+        {
+            "model": "m",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": json.dumps(first_detail),
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "call_read",
+                            "name": "Read",
+                            "input": {},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_read",
+                            "content": "contents",
+                        }
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": json.dumps(second_detail),
+                        }
+                    ],
+                },
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": "done"},
+            ],
+        }
+    )
+
+    body = messages_chat_body(open_router_provider, request)
+
+    assistants = [
+        message
+        for message in array_payload(body["messages"])
+        if object_payload(message)["role"] == "assistant"
+    ]
+    assert object_payload(assistants[0])["reasoning_details"] == [first_detail]
+    assert assistants[1] == {
+        "role": "assistant",
+        "content": " ",
+        "reasoning_details": [second_detail],
+    }
+    assert "reasoning_details" not in object_payload(assistants[2])
+
+
+@pytest.mark.asyncio
+async def test_stream_maps_reasoning_content_and_details() -> None:
+    redacted = {"type": "reasoning.encrypted", "data": "opaque"}
+    stream = AsyncStream(
+        [
+            _chunk(reasoning_details=[{"type": "reasoning.text", "text": "plan "}]),
+            _chunk(reasoning_content="plan "),
+            _chunk(reasoning_details=[redacted]),
+            _chunk(content="done", finish_reason="stop"),
+        ]
+    )
+    async with scripted_chat(_make_provider) as (open_router_provider, create):
+        create.return_value = stream
+        events = [
+            frame
+            async for event in open_router_provider.stream_messages(
+                make_request(), provider_call("moonshotai/kimi-k2.6:free")
+            )
+            for frame in event.frames
+        ]
+
+    event_text = "".join(events)
+    parsed = parse_sse_text(event_text)
+    assert thinking_content(parsed) == "plan "
+    carriers = [
+        object_payload(event.data["content_block"])["data"]
+        for event in parsed
+        if event.event == "content_block_start"
+        and object_payload(event.data["content_block"])["type"] == "redacted_thinking"
+    ]
+    assert carriers == [redacted["data"]]
+    assert text_content(parsed) == "done"
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_model_infos_filter_tool_models_and_thinking_metadata(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    payload: JsonObject = {
+        "data": [
+            {
+                "id": "tool-model",
+                "supported_parameters": ["tools", "reasoning"],
+                "architecture": {"input_modalities": ["text", "image"]},
+                "context_length": 262144,
+                "top_provider": {
+                    "context_length": 999999,
+                    "max_completion_tokens": 32768,
+                },
+            },
+            {
+                "id": "tool-model-with-malformed-capabilities",
+                "supported_parameters": ["tools", 7],
+                "architecture": {"input_modalities": ["text"]},
+            },
+            {"id": "plain-model", "supported_parameters": []},
+        ]
+    }
+    infos = await list_standard_models(open_router_provider, payload)
+
+    assert infos == frozenset(
+        {
+            ProviderModelInfo(
+                "tool-model",
+                supports_thinking=True,
+                input_modalities=frozenset(
+                    {ModelInputModality.TEXT, ModelInputModality.IMAGE}
+                ),
+                context_window_tokens=262144,
+                max_output_tokens=32768,
+            ),
+            ProviderModelInfo(
+                "tool-model-with-malformed-capabilities",
+                input_modalities=frozenset({ModelInputModality.TEXT}),
+            ),
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_closes_openai_client(
+    open_router_provider: OpenRouterProvider,
+) -> None:
+    await assert_cleanup_closes_client(open_router_provider)
